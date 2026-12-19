@@ -18,7 +18,7 @@ use crate::data::nocow_locking::{bkey_lock_cas, bkey_unlock_cas, NocowKind};
 use crate::data::ptrs::{extents_match, Ptrs, PtrsMut};
 use crate::data::write::{index_update_wq, write_op_error, WriteState, WriteFor, WriteKeys, WriteArgs,
     Written, WriteFlags as w};
-use crate::data::write_replicas::{InFlight, IoRefs, Refs};
+use crate::data::write_replicas::{InFlight, IoRefs, Refs, ReplicaErrs};
 use crate::os::{bio::BioRange, kernel::unlikely};
 use crate::errcode::{Errcode, BchError};
 use crate::alloc::capacity::DiskReservation;
@@ -314,7 +314,7 @@ pub(crate) async fn nocow_write(op: &WriteArgs, res: &mut DiskReservation<WriteR
         NocowEnd::Last
     });
     written.sectors += (st.pos.offset - start) as u32;
-    let errs = io.wait(at).await;
+    let errs = ReplicaErrs::from(io.wait(at).await);
     if let WriteFor::Inode(devs_need_flush) = of {
         for dev in unflushed.load_values().iter_ones() {
             devs_need_flush.set_aliased(dev, true);

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
 //! A write's replicas, written: a clone of the write's bvecs for each of its
-//! key's pointers, from the device's set, given to its IO - each clone's end
-//! its own, in its endio, what it came to put to the write's Gather - and
-//! what failed returned, once all are done.
+//! key's pointers - a data write's, each of its write point's buckets - from
+//! the device's set, given to its IO - each clone's end its own, in its
+//! endio, what it came to put to the write's Gather: written, failed, or for
+//! an append, where it Landed - and what failed returned, once all are done.
 //!
 //! What's in flight frees itself, so a clone's set is waited on whatever the
 //! write has in flight.
@@ -13,7 +14,7 @@ use crate::c;
 use crate::errcode::{status::BLK_STS_REMOVED, BchError};
 use crate::init::dev::AtomicDevsMask;
 use crate::sb::members_format::MEMBER_INVALID;
-use crate::data::dev_bio::{DevBio, DevErrs};
+use crate::data::dev_bio::{DevBio, DevErrs, Holding};
 use crate::data::nocow_locking::NocowKind;
 use crate::data::ptrs::Ptrs;
 use crate::data_structures::array_vec::ArrayVec;
@@ -33,6 +34,7 @@ const PTRS: usize = BKEY_PTRS_MAX as usize;
 #[derive(Clone, Copy)]
 pub enum Dest {
     At(u64),
+    Append { zone: u64, extent: u16 },
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +60,30 @@ fn key_replicas(fs: &Fs, k: &BkeyI) -> ArrayVec<Replica, PTRS> {
 /// buckets'; a nocow pass's can, but it fails the whole write on any.
 pub type ReplicaErrs = DevErrs<PTRS>;
 
+#[derive(Clone, Copy)]
+pub struct Landed {
+    pub dev:    u8,
+    pub extent: u16,
+    pub sector: u64,
+}
+
+pub enum ReplicaDone {
+    Written,
+    Failed(u8, c::blk_status_t),
+    Landed(Landed),
+}
+
+pub type ReplicaDones = ArrayVec<ReplicaDone, PTRS>;
+
+impl From<ReplicaDones> for ReplicaErrs {
+    fn from(dones: ReplicaDones) -> Self {
+        DevErrs(dones.into_iter().filter_map(|d| match d {
+            ReplicaDone::Failed(dev, status) => Some((dev, status)),
+            _ => None,
+        }).collect())
+    }
+}
+
 /// A write's replicas in flight, each a clone of what it writes - borrowed
 /// for 's - from its device's set, put to its Gather at its end.
 pub(crate) struct InFlight<'s> {
@@ -67,7 +93,7 @@ pub(crate) struct InFlight<'s> {
     ty:        DataType,
     opf:       u32,
     ioprio:    u16,
-    done:      Scope<'s, ReplicaErrs, waiter::Async>,
+    done:      Scope<'s, ReplicaDones, waiter::Async>,
     /* nocow writes: devices written without FUA, whose caches need a flush */
     unflushed: Option<&'s AtomicDevsMask>,
 }
@@ -87,14 +113,14 @@ pub(crate) enum Refs<R: IoRefIdx> {
 }
 
 impl<'s> InFlight<'s> {
-    pub(crate) fn new(fs: &'s Fs, done: &'s Gather<ReplicaErrs, waiter::Async>, ty: DataType, opf: u32, ioprio: u16)
+    pub(crate) fn new(fs: &'s Fs, done: &'s Gather<ReplicaDones, waiter::Async>, ty: DataType, opf: u32, ioprio: u16)
         -> Self
     {
         Self::with(fs, done, |ca| &ca.write_clones, ty, opf, ioprio)
     }
 
     /// Its clones from the set @clones picks: a journal write's.
-    pub(crate) fn with(fs: &'s Fs, done: &'s Gather<ReplicaErrs, waiter::Async>, clones: fn(&Dev) -> &BioSet<DevBio>,
+    pub(crate) fn with(fs: &'s Fs, done: &'s Gather<ReplicaDones, waiter::Async>, clones: fn(&Dev) -> &BioSet<DevBio>,
                 ty: DataType, opf: u32, ioprio: u16) -> Self {
         InFlight { fs, clones, ty, opf, ioprio, done: Scope::new(done), unflushed: None }
     }
@@ -103,8 +129,8 @@ impl<'s> InFlight<'s> {
         InFlight { unflushed: Some(devs), ..self }
     }
 
-    /// @range - @k's data - written to each device of @k's pointers, at their
-    /// offsets, with @refs.
+    /// @range - @k's data - written to each device of @k's pointers, with
+    /// @refs.
     pub(crate) fn submit<R: IoRefIdx>(&self, range: BioRange<'s>, k: &BkeyI, refs: Refs<R>)
     where
         DevIoRef<R>: Into<BlockDev>,
@@ -127,40 +153,47 @@ impl<'s> InFlight<'s> {
         };
 
         for r in replicas {
-            let Dest::At(sector) = r.dest;
             let ca = match &mut given {
                 None      => fs.dev_get_ioref::<R>(r.dev.into()),
                 Some(cas) => Some(cas.next().expect("a write's io refs, one per pointer")),
             };
             let Some(ca) = ca else {
-                self.done.get().put(Some((r.dev, BLK_STS_REMOVED)));
+                self.done.get().put(ReplicaDone::Failed(r.dev, BLK_STS_REMOVED));
                 continue;
             };
             ca.io_done_add(WRITE, ty, (range.len() >> 9).into());
-            let nocow = nocow.then(|| ca.sector_to_bucket(sector));
+            let (opf, start, holding) = match r.dest {
+                Dest::At(sector) if nocow => (opf, sector, Holding::Nocow(ca.sector_to_bucket(sector))),
+                Dest::At(sector) => (opf, sector, Holding::Nothing),
+                Dest::Append { zone, extent } => {
+                    assert!(!nocow, "a nocow write to a sequential zone");
+                    ((opf & !((1 << c::REQ_OP_BITS) - 1)) | c::req_op_REQ_OP_ZONE_APPEND, zone,
+                     Holding::Append { extent, zone })
+                }
+            };
             if !matches!(ty, DataType::btree | DataType::journal) && fs.opts().no_data_io.get() {
-                if let Some(bucket) = nocow {
+                if let Holding::Nocow(bucket) = holding {
                     fs.nocow_locks.unlock_bucket(pos(r.dev.into(), bucket), NocowKind::Update);
                 }
                 continue;
             }
-            if let Some(devs) = self.unflushed && nocow.is_some() && opf & c::REQ_FUA == 0 {
+            if let Some(devs) = self.unflushed && nocow && opf & c::REQ_FUA == 0 {
                 devs.set_aliased(r.dev.into(), true);
             }
 
             let _noio = MemallocFlags::noio();
             let mut n = (self.clones)(&ca)
-                .alloc_as::<_, BchError, _>(0, opf, |_| DevBio::holding_nocow(nocow, Ok(Bio::of(range, opf))))
+                .alloc_as::<_, BchError, _>(0, opf, |_| DevBio::holding(holding, Ok(Bio::of(range, opf))))
                 .expect("a replica's clone: its set waits for one");
             if self.ioprio != 0 {
                 n.as_mut().bio_mut().set_ioprio(self.ioprio);
             }
-            n.submit_gathered(ca.into(), sector, self.done.get());
+            n.submit_gathered(ca.into(), start, self.done.get());
         }
     }
 
     /// Every replica done, resumed @at: what they came to.
-    pub(crate) fn wait<'w>(&'w self, at: Resume<'w>) -> Resumed<'w, GatherWait<'w, ReplicaErrs, u32>> {
+    pub(crate) fn wait<'w>(&'w self, at: Resume<'w>) -> Resumed<'w, GatherWait<'w, ReplicaDones, u32>> {
         self.done.wait(at)
     }
 }
@@ -181,5 +214,5 @@ pub async fn write_replicas<O: BioOwner<Owns = Data>>(fs: &Fs, bio: Remapped<'_,
      * failed btree writes yet (due to device removal/ro):
      */
     io.submit::<DevReadRefKind>(range, k, Refs::Get);
-    io.wait(at).await
+    io.wait(at).await.into()
 }

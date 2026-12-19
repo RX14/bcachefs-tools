@@ -72,9 +72,10 @@ fn write_buf_alloc(fs: &Fs, wp: &LockedWritePoint<'_>, len: u32, short: &mut All
         None    => pages::max_size(c::BIO_MAX_VECS as u16) as u32,
         Some(b) => c::BIO_MAX_VECS * PAGE_SIZE as u32 - (b.as_ptr().addr() & (PAGE_SIZE - 1)) as u32,
     };
-    let output_available = (wp.sectors_free() << 9).min(len).min(max);
-
     let block_size = u32::from(fs.opts().block_size.get());
+    let append_max = wp.append_limit().map_or(u32::MAX, |l| l.bounce(block_size));
+    let output_available = (wp.sectors_free() << 9).min(len).min(max).min(append_max);
+
     assert!(output_available & (block_size - 1) == 0, "an extent's buffer of {output_available} bytes, not whole blocks");
 
     let _noio = MemallocFlags::noio();
@@ -222,6 +223,7 @@ fn write_prep_encoded_data(fs: &Fs, op: &WriteArgs, st: &mut WriteState, data: &
     if st.crc.uncompressed_size == st.crc.live_size &&
        st.crc.uncompressed_size <= fs.opts().encoded_extent_max.get() >> 9 &&
        st.crc.compressed_size <= wp.sectors_free() &&
+       wp.append_limit().is_none_or(|l| l.fit(*data, fs.block_bytes() as u32) == data.len()) &&
        st.crc.csum_type.get().is_encryption() == op.bits.csum_type().is_encryption() &&
        (st.crc.compression_type == op.compression().to_type(fs) ||
         op.bits.incompressible()) {
@@ -411,6 +413,16 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
     if dst.is_none() && write_corrupt_ratio != 0 {
         dst = Some(write_buf_alloc(fs, wp, data.len(), &mut short, ec_buf));
     }
+    let in_place_max = match wp.append_limit() {
+        Some(l) if dst.is_none() => match l.fit(*data, fs.block_bytes() as u32) {
+            0 => {
+                dst = Some(write_buf_alloc(fs, wp, data.len(), &mut short, ec_buf));
+                u32::MAX
+            }
+            n => n,
+        },
+        _ => u32::MAX,
+    };
     let bounce = dst.is_some();
     let start = *data;
     let mut out = dst.as_ref().map(ExtentBuf::range);
@@ -450,7 +462,7 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
             });
 
             if !crc.is_compressed() {
-                dst_len = room(&out, data).min(src_size);
+                dst_len = room(&out, data).min(src_size).min(in_place_max - total_input);
                 dst_len = dst_len.min(wp.sectors_free() << 9);
 
                 if op.bits.csum_type() != CsumType::none {
@@ -546,6 +558,7 @@ pub(crate) fn write_extent<'a>(fs: &Fs, op: &WriteArgs, st: &mut WriteState, key
 
             if !(room(&out, data) != 0 &&
                  data.len() != 0 &&
+                 total_input < in_place_max &&
                  wp.sectors_free() != 0 &&
                  keys.reserve(WRITE_EXTENT_U64s_MAX).is_ok()) {
                 return Ok(());

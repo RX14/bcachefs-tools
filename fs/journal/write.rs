@@ -20,7 +20,7 @@ use crate::data::dev_bio::{DevBio, DevErrs};
 use crate::data::extents::bkey_append_ptr;
 use crate::data::extents_format::ExtentPtr;
 use crate::data::ptrs::{BkeyVPtrs, IoFailures, Ptrs};
-use crate::data::write_replicas::{InFlight, IoRefs, Refs};
+use crate::data::write_replicas::{InFlight, IoRefs, Refs, ReplicaErrs};
 use crate::data_structures::{array_vec::ArrayVec, dst_room::{DstRoomIn, Storage}, fifo::FifoRead};
 use crate::debug::trace::events;
 use crate::errcode::{BchError, Errcode};
@@ -1356,7 +1356,7 @@ async fn write_task(w: &'static JournalBuf, seq: u64) -> Written {
             let io = InFlight::with(fs, &done, |ca| &ca.journal.bio_set, DataType::journal, opf, IOPRIO_RT);
             let (_, range) = written.data.split();
             io.submit::<DevWriteRefKind>(range.take(bytes), &key, Refs::Given(cas));
-            io.wait(Resume::INLINE).await
+            ReplicaErrs::from(io.wait(Resume::INLINE).await)
         };
         written.note_failed(fs, errs.failed(), false);
         if flush {
