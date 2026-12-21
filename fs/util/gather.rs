@@ -52,7 +52,8 @@
 //! allocate, so the owner makes the room, getting each ref by try_get() -
 //! which can fail, where get() can't; get() on one doesn't build. The owner
 //! take()s what's been put so far while refs are still out, without waiting
-//! for the rest: reaping.
+//! for the rest: reaping. A Gather<ArrayVec<T, N>> collects them the same,
+//! without allocating: its owner takes no more than N refs.
 //!
 //! The wait is a Completion on the Gather's Done, of its waiter kind: Sync's,
 //! wait_sync(), sleeping as closure_sync() does, or Async's, wait(),
@@ -71,6 +72,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use core::task::{ready, Context, Poll};
+use crate::data_structures::array_vec::ArrayVec;
 use crate::locking::{Locked, SpinLockIrq};
 use crate::new_lock;
 use crate::util::alloc::{init_with, Alloc, AllocError, Box, Vec};
@@ -138,6 +140,23 @@ impl<E: AtomicErr> Fold for Result<(), E> {
 
     fn result(acc: &E::Atomic) -> Self {
         E::load(acc).map_or(Ok(()), Err)
+    }
+}
+
+impl<T: Send, const N: usize> Fold for ArrayVec<T, N> {
+    type Item = T;
+    type Acc = Locked<SpinLockIrq, ArrayVec<T, N>>;
+
+    fn acc() -> impl PinInit<Self::Acc> {
+        new_lock!(ArrayVec::new())
+    }
+
+    fn fold(acc: &Self::Acc, v: T) {
+        acc.lock().push(v);
+    }
+
+    fn result(acc: &Self::Acc) -> Self {
+        core::mem::replace(&mut *acc.lock(), ArrayVec::new())
     }
 }
 
