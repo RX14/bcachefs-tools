@@ -872,15 +872,14 @@ impl Fs {
         let sb = self.sb_lock();
         let mark = self.mark_lock().read();
 
-        for e in sb.sb().replicas_entries().filter(|e| e.devs.iter().any(|&d| u32::from(d) == dev)) {
+        for e in sb.sb().replicas_entries().filter(|e| {
+            e.devs.iter().any(|&d| u32::from(d) == dev) && !self.replicas_obsolete(e.data_type)
+        }) {
             write!(out, "  superblock replicas entry ");
             e.to_text(out);
             if let Some(pos) = try_replicas_acct(e.data_type, e.nr_required.unwrap_or(1), e.devs) {
                 let v = accounting_mem::mem_read_locked(self, &mark, &pos);
                 write!(out, ": {} sectors accounted", ReplicasCounters::from_slice(&v).sectors);
-            }
-            if self.replicas_obsolete(e.data_type) {
-                write!(out, " (stale: this filesystem doesn't keep user data replicas entries)");
             }
             write!(out, "\n");
         }
